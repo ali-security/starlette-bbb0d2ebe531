@@ -646,3 +646,39 @@ def test_staticfiles_absolute_paths_never_reach_the_filesystem(
     # Relative paths are still resolved against the served directory.
     assert app.lookup_path("index.html") == ("", None)
     assert realpath_calls > 0
+
+
+def test_staticfiles_rejects_ntfs_alternate_streams(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    statics_path = tmp_path / "static"
+    statics_path.mkdir()
+    app = StaticFiles(directory=statics_path)
+    monkeypatch.setattr("starlette.staticfiles.os.name", "nt")
+
+    full_path, stat_result = app.lookup_path("file.txt:secret")
+
+    assert full_path == ""
+    assert stat_result is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="':' is not valid in Windows file names")
+def test_staticfiles_rejects_ntfs_alternate_streams_that_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # On POSIX a ':' is a plain file name character, so create a file whose
+    # name looks like an NTFS alternate data stream: unpatched, the lookup
+    # would find and serve it once `os.name` reports Windows.
+    statics_path = tmp_path / "static"
+    statics_path.mkdir()
+    (statics_path / "file.txt:secret").write_text("secret")
+    app = StaticFiles(directory=statics_path)
+
+    full_path, stat_result = app.lookup_path("file.txt:secret")
+    assert stat_result is not None
+
+    monkeypatch.setattr("starlette.staticfiles.os.name", "nt")
+    full_path, stat_result = app.lookup_path("file.txt:secret")
+
+    assert full_path == ""
+    assert stat_result is None
