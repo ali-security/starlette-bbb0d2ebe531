@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import codecs
 import os
+import sys
 import threading
 import typing
 from collections.abc import AsyncGenerator, Generator
@@ -697,13 +699,105 @@ async def test_urlencoded_limits_stop_parsing_within_a_single_chunk() -> None:
 
 
 def test_user_safe_decode_helper() -> None:
-    result = _user_safe_decode(b"\xc4\x99\xc5\xbc\xc4\x87", "utf-8")
+    result = _user_safe_decode(b"\xc4\x99\xc5\xbc\xc4\x87")
     assert result == "ężć"
 
 
-def test_user_safe_decode_ignores_wrong_charset() -> None:
-    result = _user_safe_decode(b"abc", "latin-8")
-    assert result == "abc"
+def test_user_safe_decode_falls_back_to_latin_1() -> None:
+    result = _user_safe_decode(b"\xe9")
+    assert result == "é"
+
+
+@pytest.mark.parametrize(
+    "charset,value,expected",
+    [
+        ("utf-8", b"\xc4\x99\xc5\xbc\xc4\x87", "ężć"),
+        ("utf-8", b"\xe9", "é"),
+        ("latin-1", b"\xc4\x99\xc5\xbc\xc4\x87", "ężć"),
+        ("invalid-charset", b"\xe9", "é"),
+    ],
+)
+def test_multipart_request_decodes_charset(
+    charset: str, value: bytes, expected: str, test_client_factory: TestClientFactory
+) -> None:
+    content = (
+        b'--boundary\r\nContent-Disposition: form-data; name="value"\r\n\r\n'
+        + value
+        + b"\r\n--boundary--\r\n"
+    )
+    content_type = f"multipart/form-data; charset={charset}; boundary=boundary"
+    client = test_client_factory(app)
+    response = client.post("/", content=content, headers={"Content-Type": content_type})
+    assert response.status_code == 200
+    assert response.json() == {"value": expected}
+
+
+def test_multipart_request_ignores_charset(
+    test_client_factory: TestClientFactory,
+) -> None:
+    charset = "starlette-test-invalid-charset"
+    search_codec = mock.Mock(return_value=None)
+
+    content = (
+        b'--boundary\r\nContent-Disposition: form-data; name="one"\r\n\r\none\r\n'
+        b'--boundary\r\nContent-Disposition: form-data; name="two"\r\n\r\ntwo\r\n'
+        b"--boundary--\r\n"
+    )
+    content_type = f"multipart/form-data; charset={charset}; boundary=boundary"
+    codecs.register(search_codec)
+    try:
+        client = test_client_factory(app)
+        response = client.post(
+            "/", content=content, headers={"Content-Type": content_type}
+        )
+    finally:
+        # `codecs.unregister` is only available on Python 3.10+. On older versions
+        # the mock stays registered, which is harmless since it always returns None.
+        if sys.version_info >= (3, 10):  # pragma: no cover
+            codecs.unregister(search_codec)
+
+    assert response.status_code == 200
+    assert response.json() == {"one": "one", "two": "two"}
+    search_codec.assert_not_called()
+
+
+def test_multipart_request_ignores_charset_for_filename(
+    test_client_factory: TestClientFactory,
+) -> None:
+    charset = "starlette-test-invalid-charset"
+    search_codec = mock.Mock(return_value=None)
+
+    content = (
+        b"--boundary\r\n"
+        b'Content-Disposition: form-data; name="file"; '
+        b'filename="\xe6\x96\x87\xe6\x9b\xb8.txt"\r\n'
+        b"Content-Type: text/plain\r\n\r\n"
+        b"<file content>\r\n"
+        b"--boundary--\r\n"
+    )
+    content_type = f"multipart/form-data; charset={charset}; boundary=boundary"
+    codecs.register(search_codec)
+    try:
+        client = test_client_factory(app)
+        response = client.post(
+            "/", content=content, headers={"Content-Type": content_type}
+        )
+    finally:
+        # `codecs.unregister` is only available on Python 3.10+. On older versions
+        # the mock stays registered, which is harmless since it always returns None.
+        if sys.version_info >= (3, 10):  # pragma: no cover
+            codecs.unregister(search_codec)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "file": {
+            "filename": "文書.txt",
+            "size": 14,
+            "content": "<file content>",
+            "content_type": "text/plain",
+        }
+    }
+    search_codec.assert_not_called()
 
 
 @pytest.mark.parametrize(
